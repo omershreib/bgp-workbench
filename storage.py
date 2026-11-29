@@ -83,6 +83,29 @@ def observation(row):
     return {"utc": stamp(row["timestamp"]), **dict(zip(FIELDS, json.loads(row["fields"])))}
 
 
+def prefix_summary(database, run_id):
+    return database.execute("""
+        WITH observations_by_peer AS (
+            SELECT json_extract(fields, '$[9]') AS prefix,
+                   json_extract(fields, '$[3]') AS project,
+                   json_extract(fields, '$[4]') AS collector,
+                   json_extract(fields, '$[7]') AS peer_asn,
+                   json_extract(fields, '$[8]') AS peer_ip,
+                   COUNT(*) AS observations,
+                   MIN(timestamp) AS first_seen,
+                   MAX(timestamp) AS last_seen
+            FROM observations
+            WHERE run_id = ? AND json_extract(fields, '$[9]') <> ''
+            GROUP BY prefix, project, collector, peer_asn, peer_ip
+        )
+        SELECT prefix, SUM(observations), COUNT(*) AS collector_peer_pairs,
+               COUNT(DISTINCT peer_asn), MIN(first_seen), MAX(last_seen)
+        FROM observations_by_peer
+        GROUP BY prefix
+        ORDER BY MIN(first_seen), prefix
+    """, (run_id,))
+
+
 def result_page(database, run, kind, bucket, offset):
     start, end, width = window(run["query"])
     bins = [

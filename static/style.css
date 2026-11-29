@@ -92,7 +92,7 @@ input:not([type="checkbox"]), textarea, select {
   min-height: 39px; width: 100%; border: 1px solid #cbd6e4; border-radius: 6px; background: #fff; color: var(--ink); padding: 7px 9px; font-size: 14px;
 }
 textarea { resize: vertical; min-height: 53px; }
-textarea, #collectors, #peers { font-family: var(--mono); font-size: 13px; }
+textarea, #collectors, #peers, #transit { font-family: var(--mono); font-size: 13px; }
 input::placeholder, textarea::placeholder { color: #5f7188; opacity: 1; }
 input[type="checkbox"] { accent-color: var(--primary); width: 15px; height: 15px; margin: 0; }
 .projects { display: block; align-self: center; }
@@ -104,6 +104,8 @@ input[type="checkbox"] { accent-color: var(--primary); width: 15px; height: 15px
 .advanced { margin: 17px 0 0; border-top: 1px solid #e6ecf4; padding: 10px 0 1px; }
 summary { font-size: 13px; font-weight: 600; color: #3f5775; }
 .advanced-grid { grid-template-columns: 2fr 2fr 1fr; margin-top: 10px; }
+.path-field { grid-column: 1 / -1; }
+.path-note { color: var(--muted); font-size: 12px; margin-top: 9px; }
 .query-actions, .result-actions, .dialog-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .query-actions { margin-top: 13px; }
 .button {

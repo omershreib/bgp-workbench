@@ -76,10 +76,11 @@
             </div>
           </div>
           <details class="advanced">
-            <summary>Collector, peer, and row settings</summary>
+            <summary>AS path, collectors, peers, and row limit</summary>
             <div class="advanced-grid">
+              <div class="form-field path-field"><label for="transit">Transit AS path</label><input id="transit" placeholder="3491 or 3491 198949 26337" spellcheck="false"><small>Enter one transit ASN or an ordered sequence of adjacent ASNs. Leave Prefixes blank to search across routes.</small></div>
               <div class="form-field"><label for="collectors">Collectors</label><input id="collectors" placeholder="route-views2, rrc00" spellcheck="false"><small>Leave blank to use all selected sources.</small></div>
-              <div class="form-field"><label for="peers">Peer ASNs</label><input id="peers" placeholder="AS13335, 15169" spellcheck="false"><small>Optional if a prefix is supplied.</small></div>
+              <div class="form-field"><label for="peers">Peer ASNs</label><input id="peers" placeholder="AS13335, 15169" spellcheck="false"><small>Limit results to these collector peers.</small></div>
               <div class="form-field"><label for="max_rows">Row limit</label><input id="max_rows" type="number" min="100" max="100000" step="1" value="30000"></div>
             </div>
           </details>
@@ -99,6 +100,7 @@
           <div class="result-actions" id="result-actions" hidden>
             <button id="copy-command" class="button secondary compact" type="button">Copy command</button>
             <a id="export" class="button secondary compact" hidden>Export CSV</a>
+            <a id="export-prefixes" class="button secondary compact" hidden>Export prefixes</a>
             <button id="cancel" class="button secondary compact danger" type="button" hidden>Cancel run</button>
           </div>
         </div>
@@ -114,6 +116,7 @@
           </div>
           <details id="diagnostics" class="diagnostics" hidden><summary id="diagnostic-label">Query details</summary><pre id="message"></pre></details>
           <details class="command"><summary>BGPReader command</summary><pre id="command"></pre></details>
+          <p id="path-note" class="path-note" hidden>Transit AS path filters return matching announcements and RIB entries. To analyze withdrawals and replacement paths, rerun with the candidate prefixes and clear the path filter.</p>
           <div class="metrics">
             <div><span>Announcements</span><strong id="count-A">0</strong></div>
             <div><span>Withdrawals</span><strong id="count-W">0</strong></div>

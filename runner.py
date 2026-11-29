@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import re
 import selectors
 import shlex
 import shutil
@@ -17,9 +18,11 @@ from storage import FIELDS, connect, window
 
 
 TIMEOUT_SECONDS = 600
+PATH_SEGMENTS = re.compile(r"\{[^}]*\}|\[[^\]]*\]|\([^)]*\)|<[^>]*>|\S+")
+AS_PATH_INDEX = FIELDS.index("as_path")
 
 
-def parse_line(line, start, end):
+def parse_line(line, start, end, transit=()):
     values = line.decode("utf-8", errors="replace").rstrip("\r").split("|")
     if len(values) != len(FIELDS) or values[1] not in ("A", "W", "R"):
         return None
@@ -29,6 +32,12 @@ def parse_line(line, start, end):
         return None
     if not math.isfinite(timestamp) or not start <= timestamp < end + 1:
         return None
+    if transit:
+        path = tuple(PATH_SEGMENTS.findall(values[AS_PATH_INDEX]))
+        if not path or not path[-1].isdigit() or path[-1] == transit[0]:
+            return None
+        if not any(path[i:i + len(transit)] == transit for i in range(len(path) - len(transit) + 1)):
+            return None
     return timestamp, values[1], json.dumps(values)
 
 
@@ -94,6 +103,7 @@ class Runner:
         deadline = time.monotonic() + TIMEOUT_SECONDS
         pending = []
         count = 0
+        transit = tuple(query.get("transit", "").split())
         stdout = b""
         stderr = b""
         status, message = "completed", ""
@@ -123,7 +133,7 @@ class Runner:
                         if len(stdout) > 1048576:
                             raise ValueError("BGPReader returned a line longer than 1 MB.")
                         for line in lines:
-                            parsed = parse_line(line, start, end)
+                            parsed = parse_line(line, start, end, transit)
                             if parsed is None:
                                 continue
                             if count == query["max_rows"]:

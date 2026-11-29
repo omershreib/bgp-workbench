@@ -15,7 +15,9 @@ from werkzeug.exceptions import HTTPException
 
 from queries import bounded_int, utc_now, utc_text, validate
 from runner import Runner
-from storage import BUCKETS, FIELDS, connect, decode_query, initialize, observation, result_page
+from storage import (
+    BUCKETS, FIELDS, connect, decode_query, initialize, observation, prefix_summary, result_page, stamp,
+)
 
 
 def csv_cell(value):
@@ -106,12 +108,13 @@ def create_app(database_path=None, executable=None):
         label = payload.get("label", "")
         if not isinstance(label, str) or len(label) > 80:
             raise ValueError("A query label must be at most 80 characters.")
-        default_label = (
-            query["prefixes"].split(", ")[0] if query["prefixes"]
-            else f"Peer AS{query['peers'].split(', ')[0]}"
-        )
-        if query["prefixes"].count(","):
-            default_label += f" +{query['prefixes'].count(',')}"
+        if query["prefixes"]:
+            first, *additional = query["prefixes"].split(", ")
+            default_label = f"{first} +{len(additional)}" if additional else first
+        elif query["transit"]:
+            default_label = f"AS path {query['transit']}"
+        else:
+            default_label = f"Peer AS{query['peers'].split(', ')[0]}"
         try:
             run_id = runner.start(query, label.strip() or default_label)
         except FileNotFoundError as error:
@@ -149,17 +152,24 @@ def create_app(database_path=None, executable=None):
         return jsonify(accepted=True)
 
     @app.get("/api/runs/<run_id>/results.csv")
-    def export_csv(run_id):
+    @app.get("/api/runs/<run_id>/prefixes.csv", defaults={"summary": True})
+    def export_csv(run_id, summary=False):
         with connect(path) as database:
             run = get_run(database, run_id)
         if run["status"] == "running":
             abort(409, "Wait for the run to finish before exporting.")
 
+        fields = ("utc", *FIELDS)
+        if summary:
+            fields = (
+                "prefix", "observations", "collector_peer_pairs", "distinct_peer_asns",
+                "first_observed_utc", "last_observed_utc",
+            )
+
         @stream_with_context
         def rows_csv():
             buffer = StringIO()
             writer = csv.writer(buffer)
-            fields = ("utc", *FIELDS)
             writer.writerow((*fields, "run_id", "run_status", "query_start_utc", "query_end_utc",
                              "query_settings_json", "bgpreader_command"))
             yield buffer.getvalue()
@@ -167,20 +177,25 @@ def create_app(database_path=None, executable=None):
             metadata = (run_id, run["status"], query["start"], query["end"],
                         json.dumps(query, ensure_ascii=False), run["command"])
             with connect(path) as database:
-                rows = database.execute("""
+                rows = prefix_summary(database, run_id) if summary else database.execute("""
                     SELECT timestamp, fields FROM observations WHERE run_id = ? ORDER BY id
                 """, (run_id,))
                 while batch := rows.fetchmany(500):
                     buffer.seek(0)
                     buffer.truncate()
                     for row in batch:
-                        item = observation(row)
-                        writer.writerow([csv_cell(value) for value in
-                                         (*[item[field] for field in fields], *metadata)])
+                        if summary:
+                            prefix, count, peers, asns, first_seen, last_seen = row
+                            values = (prefix, count, peers, asns, stamp(first_seen), stamp(last_seen))
+                        else:
+                            item = observation(row)
+                            values = tuple(item[field] for field in fields)
+                        writer.writerow([csv_cell(value) for value in (*values, *metadata)])
                     yield buffer.getvalue()
 
+        suffix = "-prefixes" if summary else ""
         return Response(rows_csv(), mimetype="text/csv",
-                        headers={"Content-Disposition": f'attachment; filename="bgp-{run_id}.csv"'})
+                        headers={"Content-Disposition": f'attachment; filename="bgp-{run_id}{suffix}.csv"'})
 
     return app
 

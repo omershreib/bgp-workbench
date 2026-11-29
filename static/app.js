@@ -6,10 +6,10 @@ const statuses = {
   running: "Running", completed: "Completed", failed: "Failed", cancelled: "Cancelled",
   timed_out: "Timed out", limited: "Row limit reached", interrupted: "Interrupted",
 };
-const inputs = ["prefixes", "match", "mode", "hours", "start", "end", "records", "collectors", "peers", "max_rows"];
+const inputs = ["prefixes", "match", "mode", "hours", "start", "end", "records", "transit", "collectors", "peers", "max_rows"];
 const defaults = {
   prefixes: "", match: "exact", mode: "relative", hours: 24, start: "", end: "",
-  records: "updates", collectors: "", peers: "", max_rows: 30000,
+  records: "updates", transit: "", collectors: "", peers: "", max_rows: 30000,
   projects: ["routeviews", "ris"],
 };
 let favorite = null;
@@ -58,7 +58,7 @@ function fillForm(settings, saved = null) {
   for (const box of projectBoxes()) {
     box.checked = values.projects.includes(box.value);
   }
-  document.querySelector(".advanced").open = Boolean(values.collectors || values.peers || values.max_rows !== defaults.max_rows);
+  document.querySelector(".advanced").open = Boolean(values.transit || values.collectors || values.peers || values.max_rows !== defaults.max_rows);
   timeMode();
   setFavorite(saved);
   feedback();
@@ -251,6 +251,9 @@ function renderResults(data) {
   if (!active) byId("cancel").disabled = false;
   byId("export").hidden = active;
   byId("export").href = `/api/runs/${run.id}/results.csv`;
+  byId("export-prefixes").hidden = active;
+  byId("export-prefixes").href = `/api/runs/${run.id}/prefixes.csv`;
+  byId("path-note").hidden = !run.query.transit;
   byId("run-label").textContent = run.label;
   byId("run-status").textContent = statuses[run.status];
   byId("run-status").dataset.status = run.status;

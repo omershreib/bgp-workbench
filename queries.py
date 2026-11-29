@@ -28,10 +28,12 @@ def parse_utc(raw):
         raise ValueError("Enter a valid UTC date and time.") from None
 
 
-def tokens(raw, label, limit):
+def tokens(raw, label, limit, *, unique=True):
     if not isinstance(raw, str):
         raise ValueError(f"{label} must be text.")
-    values = list(dict.fromkeys(re.findall(r"[^,\s]+", raw)))
+    values = re.findall(r"[^,\s]+", raw)
+    if unique:
+        values = list(dict.fromkeys(values))
     if len(values) > limit:
         raise ValueError(f"Enter up to {limit} {label.lower()}.")
     return values
@@ -67,8 +69,14 @@ def validate(raw):
     peer_tokens = tokens(raw.get("peers", ""), "Peer ASNs", 50)
     peers = [str(bounded_int(item.upper().removeprefix("AS"), 1, 4294967295, "Peer ASN"))
              for item in peer_tokens]
-    if not prefixes and not peers:
-        raise ValueError("Enter at least one prefix or peer ASN.")
+    transit = []
+    for token in tokens(raw.get("transit", ""), "AS path ASNs", 8, unique=False):
+        asn = token.upper().removeprefix("AS")
+        if not re.fullmatch(r"[0-9]{1,10}", asn):
+            raise ValueError("Enter ASNs in path order, such as 3491 198949 26337.")
+        transit.append(str(bounded_int(asn, 1, 4294967295, "AS path ASN")))
+    if not prefixes and not peers and not transit:
+        raise ValueError("Enter a prefix, a peer ASN, or a transit ASN.")
 
     projects = raw.get("projects", ["routeviews", "ris"])
     if (not isinstance(projects, list) or not projects
@@ -98,6 +106,7 @@ def validate(raw):
         "match": match,
         "collectors": ", ".join(collectors),
         "peers": ", ".join(dict.fromkeys(peers)),
+        "transit": " ".join(transit),
         "projects": list(dict.fromkeys(projects)),
         "records": records,
         "mode": mode,
@@ -127,6 +136,8 @@ def build_command(executable, query):
         args.extend(("-c", collector))
     for peer in query["peers"].split(", ") if query["peers"] else ():
         args.extend(("-j", peer))
+    if query.get("transit"):
+        args.extend(("-A", "_" + query["transit"].replace(" ", "_") + "_"))
     if query["prefixes"]:
         match = query["match"]
         terms = [f"prefix {match} {prefix}" for prefix in query["prefixes"].split(", ")]
