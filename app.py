@@ -50,7 +50,7 @@ def create_app(database_path=None, executable=None):
     decode_communities = create_decoder(path.parent)
 
     app = Flask(__name__)
-    app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=32768)
+    app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost", "192.168.250.1", "192.168.250.84"], MAX_CONTENT_LENGTH=32768)
     app.extensions["bgp_runner"] = runner
 
     @app.before_request
@@ -261,7 +261,7 @@ def main():
             parser.exit(1, "BGP Workbench is already using this data directory.\n")
         app = create_app(state / "workbench.sqlite3")
         try:
-            app.run(host="127.0.0.1", port=options.port, debug=False, use_reloader=False)
+            app.run(host="0.0.0.0", port=options.port, debug=False, use_reloader=False)
         finally:
             app.extensions["bgp_runner"].close()
 
