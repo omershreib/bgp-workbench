@@ -7,6 +7,7 @@ import re
 
 UTC = timezone.utc
 PROJECTS = {"routeviews", "ris"}
+LIVE_PROJECTS = {"ris-live"}
 
 
 def utc_now():
@@ -54,6 +55,8 @@ def bounded_int(value, minimum, maximum, label):
 def validate(raw):
     if not isinstance(raw, dict):
         raise ValueError("Expected query settings.")
+    mode = raw.get("mode", "relative")
+    live = mode == "live"
     prefixes = []
     for entry in tokens(raw.get("prefixes", ""), "Prefixes", 100):
         try:
@@ -64,6 +67,8 @@ def validate(raw):
             raise ValueError(f"{entry} must be a network CIDR, such as 1.1.1.0/24.") from None
 
     collectors = tokens(raw.get("collectors", ""), "Collectors", 50)
+    if live:
+        collectors = list(dict.fromkeys(name.lower().removesuffix(".ripe.net") for name in collectors))
     if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", item) for item in collectors):
         raise ValueError("Use collector names such as route-views2 or rrc00.")
     peer_tokens = tokens(raw.get("peers", ""), "Peer ASNs", 50)
@@ -75,22 +80,24 @@ def validate(raw):
         if not re.fullmatch(r"[0-9]{1,10}", asn):
             raise ValueError("Enter ASNs in path order, such as 3491 198949 26337.")
         transit.append(str(bounded_int(asn, 1, 4294967295, "AS path ASN")))
-    if not prefixes and not peers and not transit:
+    if not (prefixes or peers or transit or (live and collectors)):
         raise ValueError("Enter a prefix, a peer ASN, or a transit ASN.")
 
-    projects = raw.get("projects", ["routeviews", "ris"])
+    choices = LIVE_PROJECTS if live else PROJECTS
+    projects = raw.get("projects", ["ris-live"] if live else ["routeviews", "ris"])
     if (not isinstance(projects, list) or not projects
-            or any(not isinstance(project, str) or project not in PROJECTS for project in projects)):
-        raise ValueError("Choose Route Views, RIPE RIS, or both.")
+            or any(not isinstance(project, str) or project not in choices for project in projects)):
+        raise ValueError("Choose RIS Live." if live else "Choose Route Views, RIPE RIS, or both.")
+    if live and any(not re.fullmatch(r"rrc[0-9]{2}", collector) for collector in collectors):
+        raise ValueError("Enter RIS Live collector names such as rrc00 or rrc25.")
 
     match = raw.get("match", "exact")
     if match not in ("exact", "more", "less", "any"):
         raise ValueError("Choose a prefix match mode.")
-    records = raw.get("records", "updates")
+    records = "updates" if live else raw.get("records", "updates")
     if records not in ("updates", "ribs", "both"):
         raise ValueError("Choose Updates, RIBs, or both.")
 
-    mode = raw.get("mode", "relative")
     if mode == "fixed":
         start, end = parse_utc(raw.get("start")), parse_utc(raw.get("end"))
         if start >= end:
@@ -98,8 +105,10 @@ def validate(raw):
         time = {"start": utc_text(start), "end": utc_text(end)}
     elif mode == "relative":
         time = {"hours": bounded_int(raw.get("hours"), 1, 8760, "Hours")}
+    elif live:
+        time = {"minutes": bounded_int(raw.get("minutes", 15), 1, 120, "Stream duration")}
     else:
-        raise ValueError("Choose a relative or fixed UTC window.")
+        raise ValueError("Choose a relative, fixed, or live window.")
 
     return {
         "prefixes": ", ".join(dict.fromkeys(prefixes)),
@@ -118,6 +127,10 @@ def validate(raw):
 def resolve(query):
     if query["mode"] == "fixed":
         return query.copy()
+    if query["mode"] == "live":
+        start = utc_now()
+        end = start + timedelta(minutes=query["minutes"])
+        return {**query, "start": utc_text(start), "end": utc_text(end)}
     end = utc_now()
     start = end - timedelta(hours=query["hours"])
     fixed = {key: value for key, value in query.items() if key != "hours"}

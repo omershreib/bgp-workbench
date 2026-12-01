@@ -3,12 +3,14 @@
 import json
 import math
 import os
+from pathlib import Path
 import re
 import selectors
 import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -42,18 +44,32 @@ def parse_line(line, start, end, transit=()):
 
 
 class Runner:
-    def __init__(self, database, executable):
+    def __init__(self, database, executable, max_collectors=0, wandio_options=None):
         self.database = database
         self.executable = executable
+        self.max_collectors = max_collectors
+        self.wandio_options = wandio_options
         self.lock = threading.Lock()
         self.active = None
 
     def start(self, query, label):
-        command_path = shutil.which(self.executable)
-        if command_path is None:
-            raise FileNotFoundError("BGPReader was not found. Check command -v bgpreader or set BGPREADER.")
+        collectors = query["collectors"].split(", ") if query["collectors"] else []
+        if self.max_collectors and not 1 <= len(collectors) <= self.max_collectors:
+            raise ValueError(
+                f"Enter 1–{self.max_collectors} explicit collectors. "
+                "Run additional collectors in a separate query."
+            )
         fixed = resolve(query)
-        args = build_command(command_path, fixed)
+        if fixed["mode"] == "live":
+            helper = Path(__file__).with_name("ris_live.py").resolve()
+            args = [sys.executable, "-u", str(helper), json.dumps(query, separators=(",", ":"))]
+        else:
+            command_path = shutil.which(self.executable)
+            if command_path is None:
+                raise FileNotFoundError("BGPReader was not found. Check command -v bgpreader or set BGPREADER.")
+            args = build_command(command_path, fixed)
+            if self.wandio_options is not None:
+                args = ["env", f"LIBTRACEIO={self.wandio_options}", *args]
         run_id = uuid.uuid4().hex
         stop = threading.Event()
         with self.lock:
@@ -100,7 +116,9 @@ class Runner:
 
     def collect(self, run_id, query, args, stop):
         start, end, _ = window(query)
-        deadline = time.monotonic() + TIMEOUT_SECONDS
+        live = query["mode"] == "live"
+        duration = query["minutes"] * 60 if live else TIMEOUT_SECONDS
+        deadline = time.monotonic() + duration
         pending = []
         count = 0
         transit = tuple(query.get("transit", "").split())
@@ -119,7 +137,10 @@ class Runner:
                         status, message = "cancelled", "Query cancelled. Any collected observations are available."
                         break
                     if time.monotonic() >= deadline:
-                        status, message = "timed_out", "Stopped after 10 minutes. Try a shorter window or fewer collectors."
+                        if live:
+                            status, message = "completed", "The live stream reached its scheduled duration."
+                        else:
+                            status, message = "timed_out", "Stopped after 10 minutes. Try a shorter window or fewer collectors."
                         break
                     for key, _ in selector.select(timeout=0.25):
                         chunk = os.read(key.fd, 65536)
@@ -165,9 +186,17 @@ class Runner:
                             pass
                         process.wait()
         details = stderr.decode("utf-8", errors="replace").strip()
-        if status == "completed":
+        program = "RIS Live" if live else "BGPReader"
+        if status == "completed" and not message:
             if process.returncode != 0:
-                return "failed", f"BGPReader exited with status {process.returncode}.\n{details}".strip()
+                if process.returncode == -signal.SIGKILL:
+                    return "failed", (
+                        f"{program} was killed (SIGKILL). Check the kernel log for an out-of-memory kill "
+                        f"and retry with fewer collectors.\n{details}"
+                    ).strip()
+                return "failed", f"{program} exited with status {process.returncode}.\n{details}".strip()
+            if live:
+                return "failed", f"The live feed closed before the session ended.\n{details}".strip()
             if details:
                 return "completed", f"BGPReader diagnostics\n{details}"
         return status, message

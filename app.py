@@ -4,6 +4,7 @@ import argparse
 import csv
 import fcntl
 from io import StringIO
+from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,11 @@ import sqlite3
 from flask import Flask, Response, abort, jsonify, render_template, request, stream_with_context
 from werkzeug.exceptions import HTTPException
 
-from queries import bounded_int, utc_now, utc_text, validate
+from communities import create_decoder
+from queries import bounded_int, parse_utc, utc_now, utc_text, validate
 from runner import Runner
 from storage import (
-    BUCKETS, FIELDS, connect, decode_query, initialize, observation, prefix_summary, result_page, stamp,
+    BUCKETS, FIELDS, SORTS, connect, decode_query, initialize, observation, prefix_summary, result_page, stamp,
 )
 
 
@@ -26,12 +28,26 @@ def csv_cell(value):
     return value
 
 
+def is_raspberry_pi():
+    for model in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+        try:
+            return b"Raspberry Pi" in Path(model).read_bytes()
+        except OSError:
+            continue
+    return False
+
+
 def create_app(database_path=None, executable=None):
     state_dir = Path(os.environ.get("BGP_WORKBENCH_DIR", Path(__file__).resolve().parent / "data"))
     path = Path(database_path) if database_path else state_dir / "workbench.sqlite3"
     path.parent.mkdir(parents=True, exist_ok=True)
     initialize(path)
-    runner = Runner(path, executable or os.environ.get("BGPREADER", "bgpreader"))
+    pi = is_raspberry_pi()
+    cap = bounded_int(os.environ.get("BGP_MAX_COLLECTORS", "4" if pi else "0"), 0, 50,
+                      "BGP_MAX_COLLECTORS")
+    wandio_options = os.environ.get("LIBTRACEIO", "buffers=2" if pi else None)
+    runner = Runner(path, executable or os.environ.get("BGPREADER", "bgpreader"), cap, wandio_options)
+    decode_communities = create_decoder(path.parent)
 
     app = Flask(__name__)
     app.config.update(TRUSTED_HOSTS=["127.0.0.1", "localhost"], MAX_CONTENT_LENGTH=32768)
@@ -56,7 +72,7 @@ def create_app(database_path=None, executable=None):
 
     @app.get("/")
     def home():
-        return render_template("index.html", reader=shutil.which(runner.executable))
+        return render_template("index.html", reader=shutil.which(runner.executable), collector_cap=cap)
 
     @app.get("/api/library")
     def list_queries():
@@ -113,8 +129,10 @@ def create_app(database_path=None, executable=None):
             default_label = f"{first} +{len(additional)}" if additional else first
         elif query["transit"]:
             default_label = f"AS path {query['transit']}"
-        else:
+        elif query["peers"]:
             default_label = f"Peer AS{query['peers'].split(', ')[0]}"
+        else:
+            default_label = f"RIS Live · {query['collectors']}"
         try:
             run_id = runner.start(query, label.strip() or default_label)
         except FileNotFoundError as error:
@@ -138,10 +156,34 @@ def create_app(database_path=None, executable=None):
         if bucket is not None:
             bucket = bounded_int(bucket, 0, BUCKETS - 1, "Time bucket")
         offset = bounded_int(request.args.get("offset", 0), 0, 100000, "Page offset")
+        sort = request.args.get("sort", "time")
+        direction = request.args.get("direction", "desc").upper()
+        if sort not in SORTS or direction not in ("ASC", "DESC"):
+            raise ValueError("Choose a supported sort column and direction.")
+        prefix = request.args.get("prefix", "").strip()
+        if prefix:
+            try:
+                if "/" not in prefix:
+                    raise ValueError()
+                prefix = str(ip_network(prefix, strict=True))
+            except ValueError:
+                raise ValueError("Filter Prefix with an exact network CIDR, such as 1.1.1.0/24.") from None
+        origin = request.args.get("origin", "").strip().upper().removeprefix("AS")
+        after = request.args.get("from", "")
+        through = request.args.get("through", "")
+        filters = {
+            "kind": kind, "bucket": bucket, "prefix": prefix or None,
+            "origin": bounded_int(origin, 1, 4294967295, "Origin ASN") if origin else None,
+            "collector": request.args.get("collector", "").strip() or None,
+            "from": parse_utc(after).timestamp() if after else None,
+            "through": parse_utc(through).timestamp() + 1 if through else None,
+        }
+        if after and through and filters["from"] >= filters["through"]:
+            raise ValueError("Through UTC must be at or after From UTC.")
         with connect(path) as database:
             database.execute("BEGIN")
             run = get_run(database, run_id)
-            results = result_page(database, run, kind, bucket, offset)
+            results = result_page(database, run, filters, offset, sort, direction, decode_communities)
         return jsonify(run=run, **results)
 
     @app.post("/api/runs/<run_id>/cancel")
@@ -159,19 +201,21 @@ def create_app(database_path=None, executable=None):
         if run["status"] == "running":
             abort(409, "Wait for the run to finish before exporting.")
 
-        fields = ("utc", *FIELDS)
+        fields = ("utc", *FIELDS, "community_remarks")
         if summary:
             fields = (
                 "prefix", "observations", "collector_peer_pairs", "distinct_peer_asns",
                 "first_observed_utc", "last_observed_utc",
             )
 
+        command_column = "ris_live_command" if run["query"]["mode"] == "live" else "bgpreader_command"
+
         @stream_with_context
         def rows_csv():
             buffer = StringIO()
             writer = csv.writer(buffer)
             writer.writerow((*fields, "run_id", "run_status", "query_start_utc", "query_end_utc",
-                             "query_settings_json", "bgpreader_command"))
+                             "query_settings_json", command_column))
             yield buffer.getvalue()
             query = run["query"]
             metadata = (run_id, run["status"], query["start"], query["end"],
@@ -188,7 +232,11 @@ def create_app(database_path=None, executable=None):
                             prefix, count, peers, asns, first_seen, last_seen = row
                             values = (prefix, count, peers, asns, stamp(first_seen), stamp(last_seen))
                         else:
-                            item = observation(row)
+                            item = observation(row, decode_communities)
+                            item["community_remarks"] = " | ".join(
+                                f"{note['code']} ({note['category']}) {note['remark']} {note['source']}".strip()
+                                for note in item["community_notes"]
+                            )
                             values = tuple(item[field] for field in fields)
                         writer.writerow([csv_cell(value) for value in (*values, *metadata)])
                     yield buffer.getvalue()

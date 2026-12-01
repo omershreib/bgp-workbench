@@ -2,6 +2,8 @@
 
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
+from ipaddress import ip_network
 import json
 import math
 import sqlite3
@@ -15,12 +17,30 @@ FIELDS = (
     "communities", "old_state", "new_state",
 )
 BUCKETS = 24
+PREFIX = "NULLIF(json_extract(fields, '$[9]'), '')"
+ORIGIN = "NULLIF(json_extract(fields, '$[12]'), '')"
+COLLECTOR = "json_extract(fields, '$[4]')"
+ORIGIN_ASN = f"""CASE WHEN {ORIGIN} NOT GLOB '*[^0-9]*' THEN CAST({ORIGIN} AS INTEGER) END"""
+SORTS = {"time": "timestamp", "prefix": f"network_key({PREFIX})",
+         "origin": ORIGIN_ASN, "collector": f"{COLLECTOR} COLLATE NOCASE"}
+
+
+@lru_cache(maxsize=2048)
+def network_key(prefix):
+    if prefix is None:
+        return None
+    try:
+        network = ip_network(prefix, strict=False)
+    except ValueError:
+        return None
+    return bytes([network.version]) + network.network_address.packed + bytes([network.prefixlen])
 
 
 @contextmanager
 def connect(path):
     database = sqlite3.connect(path, timeout=10)
     database.row_factory = sqlite3.Row
+    database.create_function("network_key", 1, network_key, deterministic=True)
     database.execute("PRAGMA foreign_keys = ON")
     try:
         with database:
@@ -79,8 +99,10 @@ def stamp(seconds):
     return datetime.fromtimestamp(seconds, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def observation(row):
-    return {"utc": stamp(row["timestamp"]), **dict(zip(FIELDS, json.loads(row["fields"])))}
+def observation(row, decode_communities):
+    fields = dict(zip(FIELDS, json.loads(row["fields"])))
+    return {"utc": stamp(row["timestamp"]), **fields,
+            "community_notes": decode_communities(fields["communities"])}
 
 
 def prefix_summary(database, run_id):
@@ -106,7 +128,7 @@ def prefix_summary(database, run_id):
     """, (run_id,))
 
 
-def result_page(database, run, kind, bucket, offset):
+def result_page(database, run, filters, offset, sort, direction, decode_communities):
     start, end, width = window(run["query"])
     bins = [
         {"start": stamp(start + index * width),
@@ -126,18 +148,34 @@ def result_page(database, run, kind, bucket, offset):
         if 0 <= row["bucket"] < len(bins):
             bins[row["bucket"]][row["kind"]] += row["count"]
 
+    unique_counts = database.execute(f"""
+        SELECT COUNT(DISTINCT {PREFIX}), COUNT(DISTINCT {ORIGIN_ASN})
+        FROM observations WHERE run_id = ?
+    """, (run["id"],)).fetchone()
+    totals.update(prefixes=unique_counts[0], origins=unique_counts[1])
+
     conditions = ["run_id = ?"]
     values = [run["id"]]
+    kind, bucket = filters["kind"], filters["bucket"]
     if kind:
         conditions.append("kind = ?")
         values.append(kind)
     if bucket is not None:
         conditions.append("timestamp >= ? AND timestamp < ?")
         values.extend((start + bucket * width, start + (bucket + 1) * width))
+    for key, condition in (
+        ("prefix", f"{PREFIX} = ?"), ("origin", f"{ORIGIN_ASN} = ?"),
+        ("collector", f"{COLLECTOR} = ? COLLATE NOCASE"),
+        ("from", "timestamp >= ?"), ("through", "timestamp < ?"),
+    ):
+        if filters[key] is not None:
+            conditions.append(condition)
+            values.append(filters[key])
     filter_sql = " AND ".join(conditions)
     count = database.execute(f"SELECT COUNT(*) FROM observations WHERE {filter_sql}", values).fetchone()[0]
     rows = database.execute(f"""
         SELECT timestamp, fields FROM observations WHERE {filter_sql}
-        ORDER BY id LIMIT 50 OFFSET ?
+        ORDER BY {SORTS[sort]} {direction} NULLS LAST, id LIMIT 50 OFFSET ?
     """, [*values, offset])
-    return {"bins": bins, "totals": totals, "count": count, "rows": [observation(row) for row in rows]}
+    return {"bins": bins, "totals": totals, "count": count,
+            "rows": [observation(row, decode_communities) for row in rows]}
